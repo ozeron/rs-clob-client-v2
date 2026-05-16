@@ -9,6 +9,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -28,6 +29,15 @@ struct MockWsServer {
     message_tx: broadcast::Sender<String>,
     /// Receives subscription requests from clients
     subscription_rx: mpsc::UnboundedReceiver<String>,
+    active_connections: Arc<AtomicUsize>,
+}
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl MockWsServer {
@@ -39,8 +49,10 @@ impl MockWsServer {
         // Broadcast channel for sending to ALL clients
         let (message_tx, _) = broadcast::channel::<String>(100);
         let (subscription_tx, subscription_rx) = mpsc::unbounded_channel::<String>();
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let broadcast_tx = message_tx.clone();
+        let active_connections_for_server = Arc::clone(&active_connections);
 
         tokio::spawn(async move {
             loop {
@@ -55,9 +67,13 @@ impl MockWsServer {
                 let (mut write, mut read) = ws_stream.split();
                 let sub_tx = subscription_tx.clone();
                 let mut msg_rx = broadcast_tx.subscribe();
+                let active_connections = Arc::clone(&active_connections_for_server);
 
                 // Spawn a task to handle this connection
                 tokio::spawn(async move {
+                    active_connections.fetch_add(1, Ordering::SeqCst);
+                    let _guard = ActiveConnectionGuard(active_connections);
+
                     loop {
                         tokio::select! {
                             // Handle incoming messages from client
@@ -91,6 +107,7 @@ impl MockWsServer {
             addr,
             message_tx,
             subscription_rx,
+            active_connections,
         }
     }
 
@@ -109,6 +126,10 @@ impl MockWsServer {
             .await
             .ok()
             .flatten()
+    }
+
+    fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::SeqCst)
     }
 }
 
@@ -1044,6 +1065,24 @@ mod unsubscribe {
     use super::*;
     use crate::payloads::OTHER_ASSET_ID_STR;
 
+    async fn wait_for_active_connections(server: &MockWsServer, expected: usize) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if server.active_connections() == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {expected} active connections, got {}",
+                server.active_connections()
+            )
+        });
+    }
+
     #[tokio::test]
     async fn unsubscribe_sends_request_when_refcount_reaches_zero() {
         let mut server = MockWsServer::start().await;
@@ -1172,6 +1211,54 @@ mod unsubscribe {
             result.is_ok(),
             "Should receive messages on re-subscribed stream"
         );
+    }
+
+    #[tokio::test]
+    async fn full_unsubscribe_closes_removed_market_channel() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+
+        let client = Client::new(&endpoint, Config::default()).unwrap();
+        let asset_id = payloads::asset_id();
+
+        let _stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let sub = server.recv_subscription().await.unwrap();
+        assert!(sub.contains(&asset_id.to_string()));
+        wait_for_active_connections(&server, 1).await;
+
+        client.unsubscribe_orderbook(&[asset_id]).unwrap();
+        let unsub = server.recv_subscription().await.unwrap();
+        assert!(
+            unsub.contains("\"operation\":\"unsubscribe\""),
+            "Should send unsubscribe before closing the channel, got: {unsub}"
+        );
+        wait_for_active_connections(&server, 0).await;
+
+        let _stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+        let sub = server.recv_subscription().await.unwrap();
+        assert!(
+            sub.contains("\"type\":\"market\""),
+            "Should create a fresh market subscription after full unsubscribe, got: {sub}"
+        );
+        wait_for_active_connections(&server, 1).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_client_closes_market_connection() {
+        let mut server = MockWsServer::start().await;
+        let endpoint = server.ws_url("/ws/market");
+        let asset_id = payloads::asset_id();
+
+        let _stream = {
+            let client = Client::new(&endpoint, Config::default()).unwrap();
+            let stream = client.subscribe_orderbook(vec![asset_id]).unwrap();
+            let sub = server.recv_subscription().await.unwrap();
+            assert!(sub.contains(&asset_id.to_string()));
+            wait_for_active_connections(&server, 1).await;
+            stream
+        };
+
+        wait_for_active_connections(&server, 0).await;
     }
 
     #[tokio::test]
