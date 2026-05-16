@@ -100,6 +100,10 @@ where
     sender_tx: mpsc::UnboundedSender<String>,
     /// Broadcast sender for incoming messages
     broadcast_tx: broadcast::Sender<M>,
+    /// Shutdown signal shared by all clones of this connection manager.
+    shutdown_tx: watch::Sender<bool>,
+    /// Local receiver used to observe whether this manager has been closed.
+    shutdown_rx: watch::Receiver<bool>,
     /// Phantom data for unused type parameters
     _phantom: PhantomData<P>,
 }
@@ -118,12 +122,14 @@ where
         let (sender_tx, sender_rx) = mpsc::unbounded_channel();
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Disconnected);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         // Spawn connection task
         let connection_config = config;
         let connection_endpoint = endpoint;
         let broadcast_tx_clone = broadcast_tx.clone();
         let state_tx_clone = state_tx.clone();
+        let shutdown_rx_clone = shutdown_rx.clone();
 
         tokio::spawn(async move {
             Self::connection_loop(
@@ -133,6 +139,7 @@ where
                 broadcast_tx_clone,
                 parser,
                 state_tx_clone,
+                shutdown_rx_clone,
             )
             .await;
         });
@@ -142,6 +149,8 @@ where
             state_rx,
             sender_tx,
             broadcast_tx,
+            shutdown_tx,
+            shutdown_rx,
             _phantom: PhantomData,
         })
     }
@@ -154,15 +163,16 @@ where
         broadcast_tx: broadcast::Sender<M>,
         parser: P,
         state_tx: watch::Sender<ConnectionState>,
+        mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut attempt = 0_u32;
         let mut backoff: backoff::ExponentialBackoff = config.reconnect.clone().into();
 
         loop {
-            // Check if ConnectionManager was dropped (all sender_tx instances gone)
-            if sender_rx.is_closed() {
+            // Check if ConnectionManager was explicitly closed or all sender_tx instances are gone.
+            if *shutdown_rx.borrow() || sender_rx.is_closed() {
                 #[cfg(feature = "tracing")]
-                tracing::debug!("Sender channel closed, stopping connection loop");
+                tracing::debug!("Connection closed, stopping connection loop");
                 _ = state_tx.send(ConnectionState::Disconnected);
                 break;
             }
@@ -172,7 +182,15 @@ where
             _ = state_tx.send(ConnectionState::Connecting);
 
             // Attempt connection
-            match connect_async(&endpoint).await {
+            let connect_result = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    _ = state_tx.send(ConnectionState::Disconnected);
+                    break;
+                }
+                result = connect_async(&endpoint) => result,
+            };
+
+            match connect_result {
                 Ok((ws_stream, _)) => {
                     attempt = 0;
                     backoff.reset();
@@ -188,6 +206,7 @@ where
                         state_rx,
                         config.clone(),
                         &parser,
+                        shutdown_rx.clone(),
                     )
                     .await
                     {
@@ -207,6 +226,11 @@ where
                 }
             }
 
+            if *shutdown_rx.borrow() || sender_rx.is_closed() {
+                _ = state_tx.send(ConnectionState::Disconnected);
+                break;
+            }
+
             // Check if we should stop reconnecting
             if let Some(max) = config.reconnect.max_attempts
                 && attempt >= max
@@ -219,7 +243,13 @@ where
             _ = state_tx.send(ConnectionState::Reconnecting { attempt });
 
             if let Some(duration) = backoff.next_backoff() {
-                sleep(duration).await;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        _ = state_tx.send(ConnectionState::Disconnected);
+                        break;
+                    }
+                    () = sleep(duration) => {}
+                }
             }
         }
     }
@@ -232,6 +262,7 @@ where
         state_rx: watch::Receiver<ConnectionState>,
         config: Config,
         parser: &P,
+        mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let (mut write, mut read) = ws_stream.split();
 
@@ -239,19 +270,19 @@ where
         let (pong_tx, pong_rx) = watch::channel(Instant::now());
         let (ping_tx, mut ping_rx) = mpsc::unbounded_channel();
 
-        let heartbeat_handle = tokio::spawn(async move {
+        let mut heartbeat_handle = tokio::spawn(async move {
             Self::heartbeat_loop(ping_tx, state_rx, &config, pong_rx).await;
         });
 
         loop {
             tokio::select! {
                 // Handle incoming messages
-                Some(msg) = read.next() => {
+                msg = read.next() => {
                     match msg {
-                        Ok(Message::Text(text)) if text == "PONG" => {
+                        Some(Ok(Message::Text(text))) if text == "PONG" => {
                             _ = pong_tx.send(Instant::now());
                         }
-                        Ok(Message::Text(text)) => {
+                        Some(Ok(Message::Text(text))) => {
                             #[cfg(feature = "tracing")]
                             tracing::trace!(%text, "Received WebSocket text message");
 
@@ -272,30 +303,42 @@ where
                                 }
                             }
                         }
-                        Ok(Message::Close(_)) => {
+                        Some(Ok(Message::Close(_))) => {
                             heartbeat_handle.abort();
                             return Err(Error::with_source(
                                 Kind::WebSocket,
                                 WsError::ConnectionClosed,
                             ))
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             heartbeat_handle.abort();
                             return Err(Error::with_source(
                                 Kind::WebSocket,
                                 WsError::Connection(e),
                             ));
                         }
-                        _ => {
+                        Some(_) => {
                             // Ignore binary frames and unsolicited PONG replies.
+                        }
+                        None => {
+                            heartbeat_handle.abort();
+                            return Err(Error::with_source(
+                                Kind::WebSocket,
+                                WsError::ConnectionClosed,
+                            ));
                         }
                     }
                 }
 
                 // Handle outgoing messages from subscriptions
-                Some(text) = sender_rx.recv() => {
-                    if write.send(Message::Text(text.into())).await.is_err() {
-                        break;
+                text = sender_rx.recv() => {
+                    match text {
+                        Some(text) => {
+                            if write.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
 
@@ -304,6 +347,29 @@ where
                     if write.send(Message::Text("PING".into())).await.is_err() {
                         break;
                     }
+                }
+
+                _ = shutdown_rx.changed() => {
+                    while let Ok(text) = sender_rx.try_recv() {
+                        if write.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                heartbeat_result = &mut heartbeat_handle => {
+                    #[cfg(feature = "tracing")]
+                    if let Err(error) = heartbeat_result {
+                        tracing::debug!(?error, "WebSocket heartbeat task ended unexpectedly");
+                    }
+                    #[cfg(not(feature = "tracing"))]
+                    let _: &_ = &heartbeat_result;
+
+                    return Err(Error::with_source(
+                        Kind::WebSocket,
+                        WsError::Timeout,
+                    ));
                 }
 
                 // Check if connection is still active
@@ -380,6 +446,9 @@ where
 
     /// Send a subscription request to the WebSocket server.
     pub fn send<R: Serialize>(&self, request: &R) -> Result<()> {
+        if self.is_closed() {
+            return Err(WsError::ConnectionClosed.into());
+        }
         let json = serde_json::to_string(request)?;
         self.sender_tx
             .send(json)
@@ -393,6 +462,9 @@ where
         request: &R,
         credentials: &Credentials,
     ) -> Result<()> {
+        if self.is_closed() {
+            return Err(WsError::ConnectionClosed.into());
+        }
         let json = request.as_authenticated(credentials)?;
         self.sender_tx
             .send(json)
@@ -404,6 +476,18 @@ where
     #[must_use]
     pub fn state(&self) -> ConnectionState {
         *self.state_rx.borrow()
+    }
+
+    /// Stop the connection loop and close any active WebSocket connection.
+    pub fn close(&self) {
+        _ = self.shutdown_tx.send(true);
+        _ = self.state_tx.send(ConnectionState::Disconnected);
+    }
+
+    /// Returns `true` after [`ConnectionManager::close`] has been called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        *self.shutdown_rx.borrow()
     }
 
     /// Subscribe to incoming messages.

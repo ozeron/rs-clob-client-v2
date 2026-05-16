@@ -610,7 +610,7 @@ impl<S: State> ClientInner<S> {
                 if let Entry::Occupied(entry) = self.channels.entry(channel_type)
                     && !entry.get().subscriptions.has_subscriptions(channel_type)
                 {
-                    entry.remove();
+                    entry.remove().close();
                 }
                 Ok(())
             }
@@ -640,6 +640,16 @@ impl ChannelResources {
 
     fn connection_state(&self) -> ConnectionState {
         self.connection.state()
+    }
+
+    fn close(&self) {
+        self.connection.close();
+    }
+}
+
+impl Drop for ChannelResources {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

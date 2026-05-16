@@ -84,10 +84,10 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
-        let this = Arc::clone(self);
+        let this = Arc::downgrade(self);
+        let mut state_rx = self.connection.state_receiver();
 
         tokio::spawn(async move {
-            let mut state_rx = this.connection.state_receiver();
             let mut was_connected = state_rx.borrow().is_connected();
 
             loop {
@@ -98,6 +98,9 @@ impl SubscriptionManager {
                 }
 
                 let state = *state_rx.borrow_and_update();
+                let Some(this) = this.upgrade() else {
+                    break;
+                };
 
                 match state {
                     ConnectionState::Connected { .. } => {
